@@ -1135,7 +1135,21 @@ jobs:
 
       - name: Install build runtime
         run: |
-          brew install llvm create-dmg
+          # Homebrew stopped Intel bottles in September 2026. `brew install llvm`
+          # then compiles llvm from source for hours and fails while linking
+          # python. bindgen only needs libclang, which Xcode already ships.
+          if [ "$(uname -m)" = "x86_64" ]; then
+            export HOMEBREW_NO_AUTO_UPDATE=1
+            brew install create-dmg
+            libclang="$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain/usr/lib"
+            if [ ! -e "$libclang/libclang.dylib" ]; then
+              echo "libclang.dylib not found: $libclang"
+              exit 1
+            fi
+            echo "LIBCLANG_PATH=$libclang" >> "$GITHUB_ENV"
+          else
+            brew install llvm create-dmg
+          fi
           # pkg-config is handled in a separate step, because it may be already installed by `macos-latest`(14.7.1) runner
           if command -v pkg-config &>/dev/null; then
               echo "pkg-config is already installed"
@@ -1835,9 +1849,16 @@ jobs:
           # Increase Gradle JVM memory for CI builds
           sed -i "s/org.gradle.jvmargs=-Xmx1024M/org.gradle.jvmargs=-Xmx2g/g" ./flutter/android/gradle.properties
           cat >> ./flutter/android/gradle.properties << 'EOF'
-          systemProp.org.gradle.internal.repository.max.tentatives=12
-          systemProp.org.gradle.internal.repository.initial.backoff=5000
+          systemProp.org.gradle.internal.repository.max.tentatives=4
+          systemProp.org.gradle.internal.repository.initial.backoff=1000
+          systemProp.org.gradle.internal.http.connectionTimeout=120000
+          systemProp.org.gradle.internal.http.socketTimeout=120000
           EOF
+          # A stalled Maven download otherwise sits until the 6-hour job limit.
+          # Gradle doubles the backoff, so 12 attempts from 5s is about 6 hours.
+          if ! grep -q '^networkTimeout=' ./flutter/android/gradle/wrapper/gradle-wrapper.properties; then
+            echo 'networkTimeout=120000' >> ./flutter/android/gradle/wrapper/gradle-wrapper.properties
+          fi
           # temporary use debug sign config
           sed -i "s/signingConfigs.release/signingConfigs.debug/g" ./flutter/android/app/build.gradle
           retry_flutter() {
@@ -1845,7 +1866,7 @@ jobs:
             for attempt in 1 2 3 4 5; do
               log=$(mktemp)
               set +e
-              "$@" 2>&1 | tee "$log"
+              stdbuf -oL -eL "$@" 2>&1 | tee "$log"
               status=${PIPESTATUS[0]}
               set -e
               if [[ "$status" == 0 ]]; then
@@ -2093,9 +2114,16 @@ jobs:
           # Increase Gradle JVM memory for CI builds
           sed -i "s/org.gradle.jvmargs=-Xmx1024M/org.gradle.jvmargs=-Xmx2g/g" ./flutter/android/gradle.properties
           cat >> ./flutter/android/gradle.properties << 'EOF'
-          systemProp.org.gradle.internal.repository.max.tentatives=12
-          systemProp.org.gradle.internal.repository.initial.backoff=5000
+          systemProp.org.gradle.internal.repository.max.tentatives=4
+          systemProp.org.gradle.internal.repository.initial.backoff=1000
+          systemProp.org.gradle.internal.http.connectionTimeout=120000
+          systemProp.org.gradle.internal.http.socketTimeout=120000
           EOF
+          # A stalled Maven download otherwise sits until the 6-hour job limit.
+          # Gradle doubles the backoff, so 12 attempts from 5s is about 6 hours.
+          if ! grep -q '^networkTimeout=' ./flutter/android/gradle/wrapper/gradle-wrapper.properties; then
+            echo 'networkTimeout=120000' >> ./flutter/android/gradle/wrapper/gradle-wrapper.properties
+          fi
           # temporary use debug sign config
           sed -i "s/signingConfigs.release/signingConfigs.debug/g" ./flutter/android/app/build.gradle
           retry_flutter() {
@@ -2103,7 +2131,7 @@ jobs:
             for attempt in 1 2 3 4 5; do
               log=$(mktemp)
               set +e
-              "$@" 2>&1 | tee "$log"
+              stdbuf -oL -eL "$@" 2>&1 | tee "$log"
               status=${PIPESTATUS[0]}
               set -e
               if [[ "$status" == 0 ]]; then
@@ -2726,9 +2754,18 @@ jobs:
           git submodule sync --recursive
           git submodule update --init --recursive
       - name: Set Swap Space
-        uses: pierotofy/set-swap-space@49819abfb41bd9b44fb781159c033dba90353a7c # v1.0
-        with:
-          swap-size-gb: 12
+        shell: bash
+        run: |
+          set -euo pipefail
+          # ubuntu-24.04's only swap is /dev/zram0. The usual action fallocates
+          # that device and exits with ENOSPC before the compile starts.
+          swapfile=/swapfile-ci
+          sudo fallocate -l 12G "$swapfile"
+          sudo chmod 600 "$swapfile"
+          sudo mkswap "$swapfile"
+          sudo swapon "$swapfile"
+          swapon --show
+          free -h
 
       - name: Free Space
         run: |
@@ -3179,7 +3216,10 @@ jobs:
               [ "$(git -C /tmp/cmake rev-parse HEAD)" = "${CMAKE_COMMIT:?no pinned CMake commit for this version}" ] || exit 1
               pushd /tmp/cmake
               ./bootstrap --generator='Unix Makefiles' "--prefix=/opt/cmake-${{ env.SCITER_ARMV7_CMAKE_VERSION }}-linux-armhf"
-              make -j1 install
+              # -j1 under qemu took about 4 hours and left cargo short of the
+              # 6-hour job limit. Three compiles fit the runner; the final
+              # 32-bit link is still one process.
+              make -j3 install
               popd
               rm -rf /tmp/cmake
               export PATH="/opt/cmake-${{ env.SCITER_ARMV7_CMAKE_VERSION }}-linux-armhf/bin:$PATH"
@@ -3268,11 +3308,15 @@ jobs:
             # aborting rustc with "Rust cannot catch foreign exceptions" (a C++ bad_alloc from
             # LLVM unwinding into rustc's Rust frames). Thin LTO keeps peak memory bounded and
             # still allows cross-crate inlining; 64-bit targets keep fat LTO untouched.
+            jobs=1
             if [ "${{ matrix.job.arch }}" = "armv7" ]; then
               export CARGO_PROFILE_RELEASE_LTO=thin
               export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+              # One rustc at a time was still in the small crates when the
+              # 6-hour limit cancelled the job. The link stays one process.
+              jobs=3
             fi
-            cargo build --locked --features inline${{ matrix.job.extra_features }} --release --bins --jobs 1
+            cargo build --locked --features inline${{ matrix.job.extra_features }} --release --bins --jobs "$jobs"
             # make debian package
             mkdir -p ./Release
             mv ./target/release/rustdesk ./Release/rustdesk
