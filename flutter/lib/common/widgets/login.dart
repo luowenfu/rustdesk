@@ -11,6 +11,7 @@ import 'package:flutter_svg/flutter_svg.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../../common.dart';
+import '../../consts.dart';
 import './dialog.dart';
 import './oidc_auth_status.dart';
 
@@ -720,11 +721,16 @@ Future<bool?> _openLoginDialogOnce() async {
 }
 
 Future<bool?> _openLoginDialog() async {
+  final hideAccountPasswordLogin =
+      bind.mainGetBuildinOption(key: kOptionHideAccountPasswordLogin) == 'Y';
   var username =
       TextEditingController(text: UserModel.getLocalUserInfo()?['name'] ?? '');
   var password = TextEditingController();
-  final userFocusNode = FocusNode()..requestFocus();
-  Timer(Duration(milliseconds: 100), () => userFocusNode..requestFocus());
+  final userFocusNode = FocusNode();
+  if (!hideAccountPasswordLogin) {
+    userFocusNode.requestFocus();
+    Timer(Duration(milliseconds: 100), () => userFocusNode..requestFocus());
+  }
 
   String? usernameMsg;
   String? passwordMsg;
@@ -734,10 +740,10 @@ Future<bool?> _openLoginDialog() async {
   // Track hover state for the close icon
   bool isCloseHovered = false;
 
-  // 删除第三方登录 
+  // 删除第三方登录
   // final loginOptions = [].obs;
   // final loginOptionsError = Rxn<Object>();
-  // final loginOptionsInProgress = false.obs;
+  // final loginOptionsInProgress = hideAccountPasswordLogin.obs;
   // fetchLoginOptions() async {
   //   loginOptionsInProgress.value = true;
   //   try {
@@ -902,21 +908,22 @@ Future<bool?> _openLoginDialog() async {
           const SizedBox(
             height: 8.0,
           ),
-          LoginWidgetUserPass(
-            username: username,
-            pass: password,
-            usernameMsg: usernameMsg,
-            passMsg: passwordMsg,
-            isInProgress: isInProgress,
-            curOP: curOP,
-            onLogin: onLogin,
-            userFocusNode: userFocusNode,
-          ),
+          if (!hideAccountPasswordLogin)
+            LoginWidgetUserPass(
+              username: username,
+              pass: password,
+              usernameMsg: usernameMsg,
+              passMsg: passwordMsg,
+              isInProgress: isInProgress,
+              curOP: curOP,
+              onLogin: onLogin,
+              userFocusNode: userFocusNode,
+            ),
           thirdAuthWidget(),
         ],
       ),
       onCancel: onDialogCancel,
-      onSubmit: onLogin,
+      onSubmit: hideAccountPasswordLogin ? null : onLogin,
     );
   }).whenComplete(oidcAuth.close);
 
