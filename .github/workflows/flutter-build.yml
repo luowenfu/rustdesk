@@ -3026,6 +3026,36 @@ jobs:
           RUST_TOOLCHAIN_VERSION=$(cargo --version | awk '{print $2}')
           echo "RUST_TOOLCHAIN_VERSION=$RUST_TOOLCHAIN_VERSION" >> $GITHUB_ENV
 
+      # ubuntu-22.04-arm is arm64. The sciter image is armv7, and this runner's
+      # Docker no longer executes it: build reports exec format error. Register
+      # qemu-arm and force the image platform immediately before docker build.
+      # The action resets binfmt itself, so this has to wrap that build command.
+      - name: Run armv7 sciter image on the ARM64 runner
+        if: matrix.job.arch == 'armv7'
+        shell: bash
+        run: |
+          python3 - << 'PY'
+          import os
+          import textwrap
+          from pathlib import Path
+          script = textwrap.dedent("""\
+              #!/bin/bash
+              set -euo pipefail
+              real=/usr/bin/docker
+              if [[ "${1:-}" == "build" ]]; then
+                "$real" run --privileged --rm tonistiigi/binfmt:qemu-v10.2.3@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0 --install arm
+                exec "$real" build --platform linux/arm/v7 "${@:2}"
+              fi
+              exec "$real" "$@"
+              """)
+          path = Path(os.environ["RUNNER_TEMP"]) / "bin" / "docker"
+          path.parent.mkdir(parents=True, exist_ok=True)
+          path.write_text(script)
+          path.chmod(0o755)
+          with open(os.environ["GITHUB_PATH"], "a", encoding="utf-8") as handle:
+              handle.write(str(path.parent) + "\n")
+          PY
+
       - uses: rustdesk-org/run-on-arch-action@d3fcfbb632b84cf7f6bc772bfaaa2c2f4f8789a8 # no release tag; commit 2026-05-26
         name: Build rustdesk sciter binary for ${{ matrix.job.arch }}
         id: vcpkg
