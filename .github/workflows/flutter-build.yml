@@ -777,6 +777,11 @@ jobs:
         with:
           name: ${{ matrix.job.target }}
 
+      - name: Install unzip
+        # usbmmidd_v2.zip is unpacked with unzip. windows-2022 no longer ships it.
+        shell: pwsh
+        run: choco install unzip -y --no-progress
+
       - name: Build rustdesk
         id: build
         shell: bash
