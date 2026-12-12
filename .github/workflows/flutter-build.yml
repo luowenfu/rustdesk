@@ -2807,6 +2807,32 @@ jobs:
           EOF
           sudo dpkg --add-architecture riscv64
           sudo apt-get update -y
+          # noble-security publishes libgcc-s1, libstdc++6 and libatomic1
+          # 14.2.0-4ubuntu2~24.04.2 for amd64 only. ports still stops at
+          # 24.04.1. Multi-Arch: same then refuses the riscv64 library.
+          # Install the newest version both archives have, and hold it so the
+          # toolchain install cannot upgrade amd64 past ports.
+          pick_common() {
+            local pkg="$1" ver
+            ver=$(comm -12 \
+              <(apt-cache madison "$pkg" | awk '{print $3}' | sort -u) \
+              <(apt-cache madison "${pkg}:riscv64" | awk '{print $3}' | sort -u) \
+              | sort -V | tail -n 1)
+            if [[ -z "$ver" ]]; then
+              echo "no common version for ${pkg}" >&2
+              exit 1
+            fi
+            printf '%s\n' "$ver"
+          }
+          gccv=$(pick_common libgcc-s1)
+          stdv=$(pick_common libstdc++6)
+          atomv=$(pick_common libatomic1)
+          echo "libgcc-s1=${gccv} libstdc++6=${stdv} libatomic1=${atomv}"
+          sudo apt-get install -y --allow-downgrades \
+            "libgcc-s1=${gccv}" "libgcc-s1:riscv64=${gccv}" \
+            "libstdc++6=${stdv}" "libstdc++6:riscv64=${stdv}" \
+            "libatomic1=${atomv}" "libatomic1:riscv64=${atomv}"
+          sudo apt-mark hold libgcc-s1 libstdc++6 libatomic1
           # qemu-user-static satisfies libglib2.0-dev:riscv64's `python3 | qemu-user-static`,
           # which would otherwise replace the host's python3 with the riscv64 one.
           sudo apt-get install -y --no-install-recommends gcc-riscv64-linux-gnu \
@@ -2814,12 +2840,7 @@ jobs:
             make libssl-dev libsodium-dev qemu-user-static
           # linux-libc-dev (amd64) is named so apt upgrades the runner's copy to the riscv64
           # version when new kernel headers came out after the runner image was built.
-          # libgcc-s1, libstdc++6 and libatomic1 are already installed for amd64.
-          # Multi-Arch: same refuses the riscv64 copy unless apt is asked to
-          # move the amd64 package to the same version.
           sudo apt-get install -y --no-install-recommends linux-libc-dev \
-            libgcc-s1 libgcc-s1:riscv64 libstdc++6 libstdc++6:riscv64 \
-            libatomic1 libatomic1:riscv64 \
             libc6-dev:riscv64 libgtk-3-dev:riscv64 libxcb-randr0-dev:riscv64 \
             libxcb-shape0-dev:riscv64 libxcb-xfixes0-dev:riscv64 libxdo-dev:riscv64 \
             libxfixes-dev:riscv64 libasound2-dev:riscv64 libpulse-dev:riscv64 libva-dev:riscv64 \
@@ -3153,7 +3174,7 @@ jobs:
               real=/usr/bin/docker
               if [[ "${1:-}" == "build" ]]; then
                 "$real" run --privileged --rm tonistiigi/binfmt:qemu-v10.2.3@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0 --install arm
-                exec "$real" build --platform linux/arm/v7 "${@:2}"
+                exec "$real" build --build-arg BUILDKIT_INLINE_CACHE=1 --platform linux/arm/v7 "${@:2}"
               fi
               exec "$real" "$@"
               """)
@@ -3408,7 +3429,7 @@ jobs:
               real=/usr/bin/docker
               if [[ "${1:-}" == "build" ]]; then
                 "$real" run --privileged --rm tonistiigi/binfmt:qemu-v10.2.3@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0 --install arm
-                exec "$real" build --platform linux/arm/v7 "${@:2}"
+                exec "$real" build --build-arg BUILDKIT_INLINE_CACHE=1 --platform linux/arm/v7 "${@:2}"
               fi
               exec "$real" "$@"
               """)
