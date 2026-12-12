@@ -2807,11 +2807,12 @@ jobs:
           EOF
           sudo dpkg --add-architecture riscv64
           sudo apt-get update -y
-          # noble-security publishes libgcc-s1, libstdc++6 and libatomic1
-          # 14.2.0-4ubuntu2~24.04.2 for amd64 only. ports still stops at
-          # 24.04.1. Multi-Arch: same then refuses the riscv64 library.
-          # Install the newest version both archives have, and hold it so the
-          # toolchain install cannot upgrade amd64 past ports.
+          # noble-security publishes gcc-14-base, libgcc-s1, libstdc++6 and
+          # libatomic1 14.2.0-4ubuntu2~24.04.2 for amd64 only. ports still
+          # stops at 24.04.1. The three libraries depend on gcc-14-base at
+          # exactly the same version. Multi-Arch: same then drops the riscv64
+          # copy while apt upgrades amd64. Install the newest version both
+          # archives have, and hold it so later installs stay there.
           pick_common() {
             local pkg="$1" ver
             ver=$(comm -12 \
@@ -2824,15 +2825,21 @@ jobs:
             fi
             printf '%s\n' "$ver"
           }
+          basev=$(pick_common gcc-14-base)
           gccv=$(pick_common libgcc-s1)
           stdv=$(pick_common libstdc++6)
           atomv=$(pick_common libatomic1)
-          echo "libgcc-s1=${gccv} libstdc++6=${stdv} libatomic1=${atomv}"
+          if [[ "$basev" != "$gccv" || "$stdv" != "$gccv" || "$atomv" != "$gccv" ]]; then
+            echo "gcc runtime versions diverged: base=${basev} gcc=${gccv} std=${stdv} atom=${atomv}" >&2
+            exit 1
+          fi
+          echo "gcc-14-base=${basev} libgcc-s1=${gccv} libstdc++6=${stdv} libatomic1=${atomv}"
           sudo apt-get install -y --allow-downgrades \
+            "gcc-14-base=${basev}" "gcc-14-base:riscv64=${basev}" \
             "libgcc-s1=${gccv}" "libgcc-s1:riscv64=${gccv}" \
             "libstdc++6=${stdv}" "libstdc++6:riscv64=${stdv}" \
             "libatomic1=${atomv}" "libatomic1:riscv64=${atomv}"
-          sudo apt-mark hold libgcc-s1 libstdc++6 libatomic1
+          sudo apt-mark hold gcc-14-base libgcc-s1 libstdc++6 libatomic1
           # qemu-user-static satisfies libglib2.0-dev:riscv64's `python3 | qemu-user-static`,
           # which would otherwise replace the host's python3 with the riscv64 one.
           sudo apt-get install -y --no-install-recommends gcc-riscv64-linux-gnu \
