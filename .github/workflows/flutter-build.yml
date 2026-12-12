@@ -1868,7 +1868,7 @@ jobs:
           sed -i "s/signingConfigs.release/signingConfigs.debug/g" ./flutter/android/app/build.gradle
           retry_flutter() {
             local attempt log status
-            for attempt in 1 2 3 4 5; do
+            for attempt in 1 2 3 4 5 6 7 8; do
               log=$(mktemp)
               set +e
               stdbuf -oL -eL "$@" 2>&1 | tee "$log"
@@ -1884,10 +1884,10 @@ jobs:
               fi
               rm -f "$log"
               echo "Maven Central returned 429, retry ${attempt}"
-              if [[ "$attempt" == 5 ]]; then
+              if [[ "$attempt" == 8 ]]; then
                 return "$status"
               fi
-              sleep $((attempt * 30))
+              sleep $((attempt * 60))
             done
           }
           case ${{ matrix.job.target }} in
@@ -2133,7 +2133,7 @@ jobs:
           sed -i "s/signingConfigs.release/signingConfigs.debug/g" ./flutter/android/app/build.gradle
           retry_flutter() {
             local attempt log status
-            for attempt in 1 2 3 4 5; do
+            for attempt in 1 2 3 4 5 6 7 8; do
               log=$(mktemp)
               set +e
               stdbuf -oL -eL "$@" 2>&1 | tee "$log"
@@ -2149,10 +2149,10 @@ jobs:
               fi
               rm -f "$log"
               echo "Maven Central returned 429, retry ${attempt}"
-              if [[ "$attempt" == 5 ]]; then
+              if [[ "$attempt" == 8 ]]; then
                 return "$status"
               fi
-              sleep $((attempt * 30))
+              sleep $((attempt * 60))
             done
           }
           mv ./flutter/android/app/src/main/jniLibs/arm64-v8a/liblibrustdesk.so ./flutter/android/app/src/main/jniLibs/arm64-v8a/librustdesk.so
@@ -2814,7 +2814,12 @@ jobs:
             make libssl-dev libsodium-dev qemu-user-static
           # linux-libc-dev (amd64) is named so apt upgrades the runner's copy to the riscv64
           # version when new kernel headers came out after the runner image was built.
+          # libgcc-s1, libstdc++6 and libatomic1 are already installed for amd64.
+          # Multi-Arch: same refuses the riscv64 copy unless apt is asked to
+          # move the amd64 package to the same version.
           sudo apt-get install -y --no-install-recommends linux-libc-dev \
+            libgcc-s1 libgcc-s1:riscv64 libstdc++6 libstdc++6:riscv64 \
+            libatomic1 libatomic1:riscv64 \
             libc6-dev:riscv64 libgtk-3-dev:riscv64 libxcb-randr0-dev:riscv64 \
             libxcb-shape0-dev:riscv64 libxcb-xfixes0-dev:riscv64 libxdo-dev:riscv64 \
             libxfixes-dev:riscv64 libasound2-dev:riscv64 libpulse-dev:riscv64 libva-dev:riscv64 \
@@ -3042,7 +3047,7 @@ jobs:
 
   build-rustdesk-linux-sciter:
     if: ${{ inputs.upload-artifact }}
-    needs: [validate-update-metadata-keys]
+    needs: [validate-update-metadata-keys, build-sciter-armv7-image]
     runs-on: ${{ matrix.job.on }}
     name: build-rustdesk-linux-sciter ${{ matrix.job.target }}
     strategy:
@@ -3166,13 +3171,13 @@ jobs:
         with:
           arch: ${{ matrix.job.arch }}
           distro: ${{ matrix.job.distro }}
-          githubToken: ${{ !inputs.upload-artifact && github.token || '' }}
+          githubToken: ${{ matrix.job.arch == 'armv7' && github.token || (!inputs.upload-artifact && github.token || '') }}
           setup: |
             ls -l "${PWD}"
           dockerRunArgs: |
             --volume "${PWD}:/workspace"
           shell: /bin/bash
-          install: |
+          install: &sciter_container_install |
             apt-get update
             apt-get install -y \
                build-essential \
@@ -3357,6 +3362,98 @@ jobs:
         with:
           name: rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}-sciter.deb
           path: rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}-sciter.deb
+
+  # CMake inside qemu took about two hours and left the armv7 compile short of
+  # the 6-hour job limit. Build that image first and keep it in ghcr, so the
+  # compile job spends its limit on vcpkg and cargo. The install script is the
+  # same anchor the compile job uses; a different script would miss the cache.
+  build-sciter-armv7-image:
+    if: ${{ inputs.upload-artifact }}
+    runs-on: ubuntu-22.04-arm
+    name: build sciter armv7 image
+    strategy:
+      fail-fast: false
+      matrix:
+        job:
+          - {
+              arch: armv7,
+              target: armv7-unknown-linux-gnueabihf,
+              distro: ubuntu18.04-rustdesk,
+              deb_arch: armhf,
+              vcpkg-triplet: arm-linux,
+            }
+    steps:
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: ${{ env.SCITER_RUST_VERSION }}
+          targets: ${{ matrix.job.target }}
+          components: "rustfmt"
+
+      - name: Save Rust toolchain version
+        run: |
+          RUST_TOOLCHAIN_VERSION=$(cargo --version | awk '{print $2}')
+          echo "RUST_TOOLCHAIN_VERSION=$RUST_TOOLCHAIN_VERSION" >> $GITHUB_ENV
+
+      - name: Run armv7 sciter image on the ARM64 runner
+        shell: bash
+        run: |
+          python3 - << 'PY'
+          import os
+          import textwrap
+          from pathlib import Path
+          script = textwrap.dedent("""\
+              #!/bin/bash
+              set -euo pipefail
+              real=/usr/bin/docker
+              if [[ "${1:-}" == "build" ]]; then
+                "$real" run --privileged --rm tonistiigi/binfmt:qemu-v10.2.3@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0 --install arm
+                exec "$real" build --platform linux/arm/v7 "${@:2}"
+              fi
+              exec "$real" "$@"
+              """)
+          path = Path(os.environ["RUNNER_TEMP"]) / "bin" / "docker"
+          path.parent.mkdir(parents=True, exist_ok=True)
+          path.write_text(script)
+          path.chmod(0o755)
+          with open(os.environ["GITHUB_PATH"], "a", encoding="utf-8") as handle:
+              handle.write(str(path.parent) + "\n")
+          PY
+
+      - uses: rustdesk-org/run-on-arch-action@d3fcfbb632b84cf7f6bc772bfaaa2c2f4f8789a8 # no release tag; commit 2026-05-26
+        name: Build the armv7 sciter image
+        with:
+          arch: ${{ matrix.job.arch }}
+          distro: ${{ matrix.job.distro }}
+          githubToken: ${{ github.token }}
+          shell: /bin/bash
+          install: *sciter_container_install
+          run: |
+            echo "image ready"
+
+      - name: Confirm the armv7 image was published
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          image=$(python3 - << 'PY'
+          import os, re
+          parts = [
+              "run-on-arch",
+              os.environ["GITHUB_REPOSITORY"],
+              os.environ["GITHUB_WORKFLOW"],
+              "armv7",
+              "ubuntu18.04-rustdesk",
+          ]
+          print(re.sub(r"[^a-zA-Z0-9]", "-", "-".join(parts)).lower())
+          PY
+          )
+          repo=$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')
+          token="$GH_TOKEN"
+          unset GH_TOKEN
+          printf '%s' "$token" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker pull "ghcr.io/${repo}/${image}:latest"
 
   build-appimage:
     name: Build appimage ${{ matrix.job.target }}
